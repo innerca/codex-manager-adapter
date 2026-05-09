@@ -10,7 +10,7 @@ import {
   saveResult, getResult,
   attachTask, appendEvent, getEvents,
   updateTaskRuntime, archiveTask,
-  getWorkerOutputPath, readWorkerOutput, getSessionFeedPath,
+  getWorkerOutputPath, readWorkerOutput, getSessionFeedPath, listNotifications,
 } from '../src/store.js';
 import { normalizeWorkerOutput } from '../src/normalizer.js';
 import { isTerminal } from '../src/task-builder.js';
@@ -371,6 +371,110 @@ describe('task lifecycle', () => {
     expect(finalResult!.status).toBe('completed');
     expect(finalResult!.summary).toBe('All done');
   });
+
+  it('late worker completion overrides heuristic stall state with concrete result', async () => {
+    const sessionId = randomUUID();
+
+    const fakeWorkerPath = join(tempDir, 'late-complete-worker.sh');
+    writeFileSync(fakeWorkerPath, `#!/bin/bash
+sleep 1
+cat >/dev/null
+cat <<'EOF'
+\`\`\`json
+{"status":"completed","summary":"Recovered after slow start"}
+\`\`\`
+EOF
+`, { mode: 0o755 });
+
+    const task = makeTask(sessionId, { status: 'pending' });
+    task.runtime = { phase: 'queued' };
+    await saveTask(task);
+
+    const runner = new ClaudeRunner({ command: fakeWorkerPath, model: 'test-late-complete' });
+    const workerId = await runner.start(task);
+    await updateTask(task.task_id, { worker_id: workerId, status: 'running' });
+    await runner.submit(workerId, 'do some work');
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Simulate an early heuristic convergence while the subprocess is still alive.
+    await updateWorker(workerId, { status: 'failed' });
+    await updateTask(task.task_id, { status: 'suspected_stall' });
+    await saveResult(task.task_id, {
+      task_id: task.task_id,
+      status: 'suspected_stall',
+      summary: 'Task looked stalled before worker exit.',
+      artifacts: [],
+      metadata: {
+        runner_id: 'rules-engine',
+        model: 'unknown',
+        started_at: task.created_at,
+        completed_at: new Date().toISOString(),
+      },
+      reason_code: 'starting_timeout',
+    });
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const current = await getTask(task.task_id);
+      if (current?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const finalTask = await getTask(task.task_id);
+    const finalWorker = await getWorker(workerId);
+    const finalResult = await getResult(task.task_id);
+
+    expect(finalTask).not.toBeNull();
+    expect(finalTask!.status).toBe('completed');
+    expect(finalWorker).not.toBeNull();
+    expect(finalWorker!.status).toBe('completed');
+    expect(finalResult).not.toBeNull();
+    expect(finalResult!.status).toBe('completed');
+    expect(finalResult!.summary).toBe('Recovered after slow start');
+  }, 10000);
+
+  it('blocked_by_policy writes blocked event and notification', async () => {
+    const sessionId = randomUUID();
+
+    const fakeWorkerPath = join(tempDir, 'blocked-worker.sh');
+    writeFileSync(fakeWorkerPath, `#!/bin/bash
+cat >/dev/null
+cat <<'EOF'
+\`\`\`json
+{"status":"blocked_by_policy","summary":"Blocked by sandbox","blocked_reason":"attempted forbidden write"}
+\`\`\`
+EOF
+`, { mode: 0o755 });
+
+    const task = makeTask(sessionId, { status: 'pending' });
+    task.runtime = { phase: 'queued' };
+    await saveTask(task);
+
+    const runner = new ClaudeRunner({ command: fakeWorkerPath, model: 'test-blocked' });
+    const workerId = await runner.start(task);
+    await updateTask(task.task_id, { worker_id: workerId, status: 'running' });
+    await runner.submit(workerId, 'do some work');
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const current = await getTask(task.task_id);
+      if (current?.status === 'blocked_by_policy') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const finalTask = await getTask(task.task_id);
+    const finalResult = await getResult(task.task_id);
+    const events = await getEvents(task.task_id);
+    const notifications = await listNotifications(sessionId);
+
+    expect(finalTask).not.toBeNull();
+    expect(finalTask!.status).toBe('blocked_by_policy');
+    expect(finalResult).not.toBeNull();
+    expect(finalResult!.status).toBe('blocked_by_policy');
+    expect(events.some((e) => e.event_type === 'task_blocked')).toBe(true);
+    expect(notifications.some((n) => n.kind === 'task_blocked')).toBe(true);
+  }, 10000);
 
   describe('realistic cancellation', () => {
     it('cancel preserves partial output and survives late process exit', async () => {

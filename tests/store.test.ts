@@ -16,6 +16,7 @@ import {
   updateTaskRuntime,
   getWorkerOutputPath, deleteWorkerOutput, saveWorkerOutput, readWorkerOutput,
   appendControlPlaneLogForTask, getManagerFeedPath, getSessionFeedPath,
+  readSessionFeed,
 } from '../src/store.js';
 
 function makeTask(overrides?: Partial<Task>): Task {
@@ -323,6 +324,161 @@ describe('clean manager feed', () => {
     expect(globalEntries[0].title).toBe(task.title);
     expect(globalEntries[0].requires_manager_action).toBe(false);
     expect(sessionEntries[0].task_id).toBe(task.task_id);
+  });
+
+  it('readSessionFeed returns empty list when feed file does not exist', async () => {
+    const entries = await readSessionFeed(randomUUID());
+    expect(entries).toEqual([]);
+  });
+
+  it('readSessionFeed returns entries newest first', async () => {
+    const task = makeTask();
+    await saveTask(task);
+
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'mcp_server',
+      kind: 'task_created',
+      summary: 'First entry',
+      requires_manager_action: false,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'claude_runner',
+      kind: 'worker_started',
+      summary: 'Second entry',
+      requires_manager_action: false,
+    });
+
+    const entries = await readSessionFeed(task.owner_session_id);
+    expect(entries.length).toBeGreaterThanOrEqual(2);
+    expect(entries[0].kind).toBe('worker_started');
+    expect(entries[1].kind).toBe('task_created');
+  });
+
+  it('readSessionFeed filters by limit', async () => {
+    const task = makeTask();
+    await saveTask(task);
+
+    for (let i = 0; i < 5; i++) {
+      await appendControlPlaneLogForTask(task.task_id, {
+        source: 'mcp_server',
+        kind: 'task_created',
+        summary: `Entry ${i}`,
+        requires_manager_action: false,
+      });
+    }
+
+    const entries = await readSessionFeed(task.owner_session_id, { limit: 3 });
+    expect(entries).toHaveLength(3);
+  });
+
+  it('readSessionFeed filters by task_id', async () => {
+    const taskA = makeTask();
+    const taskB = makeTask({ owner_session_id: taskA.owner_session_id });
+    await saveTask(taskA);
+    await saveTask(taskB);
+
+    await appendControlPlaneLogForTask(taskA.task_id, {
+      source: 'mcp_server',
+      kind: 'task_created',
+      summary: 'Task A',
+      requires_manager_action: false,
+    });
+    await appendControlPlaneLogForTask(taskB.task_id, {
+      source: 'mcp_server',
+      kind: 'task_created',
+      summary: 'Task B',
+      requires_manager_action: false,
+    });
+
+    const entries = await readSessionFeed(taskA.owner_session_id, { task_id: taskA.task_id });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].task_id).toBe(taskA.task_id);
+    expect(entries[0].summary).toBe('Task A');
+  });
+
+  it('readSessionFeed filters by kind', async () => {
+    const task = makeTask();
+    await saveTask(task);
+
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'mcp_server',
+      kind: 'task_created',
+      summary: 'Created',
+      requires_manager_action: false,
+    });
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'claude_runner',
+      kind: 'worker_started',
+      summary: 'Started',
+      requires_manager_action: false,
+    });
+
+    const entries = await readSessionFeed(task.owner_session_id, { kind: 'worker_started' });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].kind).toBe('worker_started');
+  });
+
+  it('readSessionFeed filters by requires_manager_action', async () => {
+    const task = makeTask();
+    await saveTask(task);
+
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'mcp_server',
+      kind: 'task_created',
+      summary: 'Info',
+      requires_manager_action: false,
+    });
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'rules_engine',
+      kind: 'permission_requested',
+      summary: 'Needs action',
+      requires_manager_action: true,
+    });
+
+    const actionEntries = await readSessionFeed(task.owner_session_id, { requires_manager_action: true });
+    expect(actionEntries).toHaveLength(1);
+    expect(actionEntries[0].kind).toBe('permission_requested');
+    expect(actionEntries[0].requires_manager_action).toBe(true);
+
+    const infoEntries = await readSessionFeed(task.owner_session_id, { requires_manager_action: false });
+    expect(infoEntries).toHaveLength(1);
+    expect(infoEntries[0].kind).toBe('task_created');
+  });
+
+  it('readSessionFeed combines filters', async () => {
+    const task = makeTask();
+    await saveTask(task);
+
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'mcp_server',
+      kind: 'task_created',
+      summary: 'Info entry',
+      requires_manager_action: false,
+    });
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'rules_engine',
+      kind: 'permission_requested',
+      summary: 'Needs manager',
+      requires_manager_action: true,
+    });
+    await appendControlPlaneLogForTask(task.task_id, {
+      source: 'rules_engine',
+      kind: 'task_stalled',
+      summary: 'Also needs manager',
+      requires_manager_action: true,
+    });
+
+    const entries = await readSessionFeed(task.owner_session_id, {
+      task_id: task.task_id,
+      requires_manager_action: true,
+      kind: 'permission_requested',
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].kind).toBe('permission_requested');
+    expect(entries[0].summary).toBe('Needs manager');
   });
 });
 

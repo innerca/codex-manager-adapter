@@ -4,9 +4,8 @@ import type {
   Runner, RunnerCapabilities, Task, TaskResult,
   Worker, WorkerStatus,
   MemoryPack, NotificationKind,
-  TaskStatus,
 } from './types.js';
-import { isTerminal } from './task-builder.js';
+import { isHardTerminal, isTerminal } from './task-builder.js';
 import type { Watchdog } from './watchdog.js';
 import {
   saveWorker, getWorker, updateWorker,
@@ -269,9 +268,8 @@ export class ClaudeRunner implements Runner {
         getWorker(workerId),
         worker.task_id ? getTask(worker.task_id) : Promise.resolve(null),
       ]);
-      const workerTerminal = postExitWorker?.status && isTerminalWorker(postExitWorker.status);
-      const taskTerminal = currentTask?.status && (isTerminal(currentTask.status) || isManagerControlledStatus(currentTask.status));
-      if (workerTerminal || taskTerminal) {
+      const taskHardTerminal = currentTask?.status && isHardTerminal(currentTask.status);
+      if (taskHardTerminal) {
         // Emit worker_exited so the event trail is complete even after convergence.
         if (worker.task_id) {
           await Promise.all([
@@ -332,13 +330,12 @@ export class ClaudeRunner implements Runner {
     proc.on('error', async (err) => {
       this.active.delete(workerId);
 
-      const [postErrorWorker, currentTask] = await Promise.all([
+      const [, currentTask] = await Promise.all([
         getWorker(workerId),
         worker.task_id ? getTask(worker.task_id) : Promise.resolve(null),
       ]);
-      const errorWorkerTerminal = postErrorWorker?.status && isTerminalWorker(postErrorWorker.status);
-      const errorTaskTerminal = currentTask?.status && (isTerminal(currentTask.status) || isManagerControlledStatus(currentTask.status));
-      if (errorWorkerTerminal || errorTaskTerminal) return;
+      const errorTaskHardTerminal = currentTask?.status && isHardTerminal(currentTask.status);
+      if (errorTaskHardTerminal) return;
 
       await updateWorker(workerId, { status: 'failed' });
 
@@ -615,20 +612,6 @@ export class ClaudeRunner implements Runner {
 }
 
 /**
- * Worker-side terminal states (runner uses these to decide whether to overwrite).
- */
-function isTerminalWorker(status: string): boolean {
-  return ['completed', 'failed', 'cancelled'].includes(status);
-}
-
-/**
- * Manager-authored terminal/decision states that the runner must never overwrite.
- */
-function isManagerControlledStatus(status: string): boolean {
-  return ['cancelled', 'suspected_stall', 'no_progress', 'blocked_by_policy', 'permission_request'].includes(status);
-}
-
-/**
  * Record validation/progress metadata from a normalized worker result.
  * test_results → validation attempt; diffs → meaningful progress.
  */
@@ -652,7 +635,7 @@ async function saveResultAndEvent(taskId: string, result: TaskResult): Promise<v
   const terminalEvent: NotificationKind = result.status === 'completed' ? 'task_completed'
     : result.status === 'failed' ? 'task_failed'
     : result.status === 'cancelled' ? 'task_cancelled'
-    : 'task_completed'; // blocked_by_policy stays queryable through result/logs
+    : 'task_blocked';
   await appendEvent(taskId, terminalEvent, { status: result.status });
   await appendControlPlaneLogForTask(taskId, {
     source: 'claude_runner',
@@ -673,7 +656,7 @@ async function saveResultAndEvent(taskId: string, result: TaskResult): Promise<v
       model: result.metadata.model,
     },
   });
-  if (result.status === 'completed' || result.status === 'failed' || result.status === 'cancelled') {
+  if (result.status === 'completed' || result.status === 'failed' || result.status === 'cancelled' || result.status === 'blocked_by_policy') {
     ensureNotificationForTask(taskId, terminalEvent).catch(() => {});
   }
 }

@@ -87,8 +87,10 @@ export async function applyDecision(
   await updateTask(taskId, { status: targetStatus, updated_at: now });
   await updateTaskRuntime(taskId, { phase: 'done', finished_at: now });
 
-  // 2. Converge worker state if one exists
-  if (task.worker_id) {
+  // 2. Converge worker state only for concrete failure outcomes.
+  // Heuristic task outcomes such as suspected_stall / no_progress must not
+  // claim the worker process has definitively failed while it may still exit later.
+  if (task.worker_id && targetStatus === 'failed') {
     const worker = await getWorker(task.worker_id);
     if (worker && !isTerminal(worker.status)) {
       await updateWorker(task.worker_id, { status: 'failed', updated_at: now });

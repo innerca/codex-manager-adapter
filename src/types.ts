@@ -195,6 +195,7 @@ export type NotificationKind =
   | 'task_completed'
   | 'task_failed'
   | 'task_cancelled'
+  | 'task_blocked'
   | 'permission_requested'
   | 'task_stalled'
   | 'task_no_progress'

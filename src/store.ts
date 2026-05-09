@@ -9,6 +9,7 @@ import type {
   Worker, SessionIndex, RepoIndex,
   ControlPlaneLogEntry, ControlPlaneLogKind, ControlPlaneLogSource,
 } from './types.js';
+import { isTerminal } from './task-builder.js';
 
 // ── Store root ──────────────────────────────────────────────────────────────
 
@@ -461,6 +462,56 @@ export async function recordMeaningfulProgress(taskId: string): Promise<void> {
   await appendEvent(taskId, 'meaningful_progress_recorded');
 }
 
+// ── Session feed reader ──────────────────────────────────────────────────────
+
+export interface SessionFeedFilter {
+  limit?: number;
+  task_id?: string;
+  kind?: ControlPlaneLogKind;
+  requires_manager_action?: boolean;
+}
+
+/**
+ * Read the per-session control-plane feed, newest first.
+ * Returns an empty list when the feed file does not exist yet.
+ */
+export async function readSessionFeed(
+  sessionId: string,
+  filter?: SessionFeedFilter,
+): Promise<ControlPlaneLogEntry[]> {
+  const p = getSessionFeedPath(sessionId);
+  let entries: ControlPlaneLogEntry[] = [];
+  try {
+    const raw = await readFile(p, 'utf-8');
+    entries = raw
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as ControlPlaneLogEntry);
+  } catch {
+    return [];
+  }
+
+  // Sort newest first
+  entries.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+
+  if (filter) {
+    if (filter.task_id) {
+      entries = entries.filter((e) => e.task_id === filter.task_id);
+    }
+    if (filter.kind) {
+      entries = entries.filter((e) => e.kind === filter.kind);
+    }
+    if (filter.requires_manager_action !== undefined) {
+      entries = entries.filter((e) => e.requires_manager_action === filter.requires_manager_action);
+    }
+    if (filter.limit !== undefined && filter.limit > 0) {
+      entries = entries.slice(0, filter.limit);
+    }
+  }
+
+  return entries;
+}
+
 // ── Archive ─────────────────────────────────────────────────────────────────
 
 /**
@@ -473,8 +524,7 @@ export async function archiveTask(
 ): Promise<Task | null> {
   const task = await getTask(taskId);
   if (!task) return null;
-  const terminalStatuses: Task['status'][] = ['completed', 'failed', 'cancelled', 'blocked_by_policy', 'suspected_stall', 'no_progress'];
-  if (!terminalStatuses.includes(task.status)) return null;
+  if (!isTerminal(task.status)) return null;
 
   task.archived = true;
   task.updated_at = new Date().toISOString();
@@ -647,6 +697,8 @@ function buildNotificationSummary(kind: NotificationKind, task: Task): string {
       return `Task "${task.title}" failed.`;
     case 'task_cancelled':
       return `Task "${task.title}" was cancelled.`;
+    case 'task_blocked':
+      return `Task "${task.title}" was blocked by policy.`;
     case 'permission_requested':
       return `Task "${task.title}" is waiting for permission approval.`;
     case 'task_stalled':
@@ -664,9 +716,5 @@ function buildNotificationSummary(kind: NotificationKind, task: Task): string {
  */
 export async function listActiveTasksBySession(sessionId: string): Promise<Task[]> {
   const all = await listTasksBySession(sessionId);
-  return all.filter((t) => !isTerminalStatus(t.status) && !t.archived);
-}
-
-function isTerminalStatus(status: string): boolean {
-  return ['completed', 'failed', 'cancelled', 'blocked_by_policy', 'suspected_stall', 'no_progress'].includes(status);
+  return all.filter((t) => !isTerminal(t.status) && !t.archived);
 }

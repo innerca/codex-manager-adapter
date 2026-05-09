@@ -353,7 +353,7 @@ describe('reconcileTask end-to-end', () => {
     }
   });
 
-  it('converges worker to failed when task is stalled', async () => {
+  it('does not fabricate worker failure when task is heuristically stalled', async () => {
     process.env.CODEX_STALL_STARTING_MS = '1';
     try {
       const sessionId = randomUUID();
@@ -379,7 +379,7 @@ describe('reconcileTask end-to-end', () => {
       await reconcileTask(task.task_id);
       const worker = await getWorker(workerId);
       expect(worker).not.toBeNull();
-      expect(worker!.status).toBe('failed');
+      expect(worker!.status).toBe('running');
     } finally {
       delete process.env.CODEX_STALL_STARTING_MS;
     }

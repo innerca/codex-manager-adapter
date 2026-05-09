@@ -10,7 +10,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { randomUUID } from 'node:crypto';
 import type { SandboxPolicy, Task } from './types.js';
-import { buildTask, isTerminal } from './task-builder.js';
+import { buildTask, isNonTerminalManagerAction, isTerminal } from './task-builder.js';
 import { buildMemoryPack } from './memory-pack.js';
 import { ClaudeRunner } from './runner.js';
 import { normalizeWorkerOutput } from './normalizer.js';
@@ -32,6 +32,8 @@ import {
   listActiveTasksBySession,
   appendControlPlaneLog,
   appendControlPlaneLogForTask,
+  ensureNotificationForTask,
+  readSessionFeed,
 } from './store.js';
 
 // ── Session ─────────────────────────────────────────────────────────────────
@@ -183,7 +185,34 @@ const TOOLS: ToolDef[] = [
       // Submit asynchronously (fire-and-forget)
       runner.submit(workerId, instructions, memoryPack).catch((err) => {
         console.error(`[delegate_task] worker ${workerId} failed:`, err.message);
-        updateTask(task.task_id, { status: 'failed' }).catch(() => {});
+        const now = new Date().toISOString();
+        Promise.all([
+          updateTask(task.task_id, { status: 'failed' }),
+          updateTaskRuntime(task.task_id, { phase: 'done', finished_at: now }),
+          appendEvent(task.task_id, 'task_failed', { worker_id: workerId, error: err.message }),
+          saveResult(task.task_id, {
+            task_id: task.task_id,
+            status: 'failed',
+            summary: 'Worker submission failed before normal completion handling.',
+            artifacts: [],
+            metadata: {
+              runner_id: 'mcp_server',
+              model: 'unknown',
+              started_at: task.runtime?.started_at || task.created_at,
+              completed_at: now,
+            },
+            error: err.message,
+          }),
+        ]).then(() => appendControlPlaneLogForTask(task.task_id, {
+          source: 'mcp_server',
+          kind: 'task_failed',
+          status: 'failed',
+          summary: err.message,
+          requires_manager_action: true,
+          worker_id: workerId,
+        })).then(() => {
+          ensureNotificationForTask(task.task_id, 'task_failed').catch(() => {});
+        }).catch(() => {});
       });
 
       return {
@@ -311,6 +340,7 @@ const TOOLS: ToolDef[] = [
       if (!isTerminal(task.status)) {
         const result = await getResult(taskId);
         const isPermissionRequest = task.status === 'permission_request';
+        const isManagerAction = isNonTerminalManagerAction(task.status);
         return {
           task_id: taskId,
           status: task.status,
@@ -318,6 +348,8 @@ const TOOLS: ToolDef[] = [
           result: result || null,
           message: isPermissionRequest
             ? 'Task is waiting for manager permission decision. See result.permission_request for details.'
+            : isManagerAction
+            ? 'Task needs manager attention. Review the structured result and control-plane evidence.'
             : 'Task is still running or pending. Poll again later.',
           session_id: MANAGER_SESSION_ID,
           owner_session_id: task.owner_session_id,
@@ -790,6 +822,87 @@ TOOLS.push({
       no_match: notMatched.map((r) => ({
         task_id: r.task_id,
         summary: r.summary,
+      })),
+    };
+  },
+});
+
+// ──────────── inspect_manager_feed ────────────
+TOOLS.push({
+  name: 'inspect_manager_feed',
+  description:
+    'Read the session-scoped control-plane feed for this manager session. ' +
+    'Returns parsed lifecycle entries (newest first) with major milestones such as ' +
+    'task_created, worker_started, task_completed, permission_requested, ' +
+    'suspected_stall, no_progress, and advisory_needed. ' +
+    'Use this tool first when deciding whether to intervene. ' +
+    'For full evidence, fall through to get_task_events or inspect_task_logs. ' +
+    'Optional filters: limit, task_id, kind, requires_manager_action. ' +
+    'Returns an empty list when the feed file does not exist yet.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      limit: {
+        type: 'number',
+        description: 'Maximum entries to return (newest first)',
+      },
+      task_id: {
+        type: 'string',
+        description: 'Filter to entries for a specific task',
+      },
+      kind: {
+        type: 'string',
+        enum: [
+          'task_created',
+          'task_attached',
+          'worker_started',
+          'task_completed',
+          'task_failed',
+          'task_cancelled',
+          'task_blocked',
+          'permission_requested',
+          'task_stalled',
+          'task_no_progress',
+          'task_advisory',
+          'task_archived',
+          'notification_acknowledged',
+        ],
+        description: 'Filter to entries of a specific lifecycle kind',
+      },
+      requires_manager_action: {
+        type: 'boolean',
+        description: 'When true, only return entries that require manager action. When false, only return informational entries.',
+      },
+    },
+  },
+  handler: async (args) => {
+    const limit = args.limit as number | undefined;
+    const taskId = args.task_id as string | undefined;
+    const kind = args.kind as string | undefined;
+    const requiresAction = args.requires_manager_action as boolean | undefined;
+
+    const entries = await readSessionFeed(MANAGER_SESSION_ID, {
+      limit: limit && limit > 0 ? limit : undefined,
+      task_id: taskId,
+      kind: kind as import('./types.js').ControlPlaneLogKind | undefined,
+      requires_manager_action: requiresAction,
+    });
+
+    return {
+      session_id: MANAGER_SESSION_ID,
+      count: entries.length,
+      entries: entries.map((e) => ({
+        entry_id: e.entry_id,
+        timestamp: e.timestamp,
+        task_id: e.task_id,
+        worker_id: e.worker_id,
+        source: e.source,
+        kind: e.kind,
+        status: e.status,
+        title: e.title,
+        summary: e.summary,
+        requires_manager_action: e.requires_manager_action,
+        details: e.details,
       })),
     };
   },

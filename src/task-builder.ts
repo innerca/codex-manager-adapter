@@ -1,6 +1,23 @@
 import type { Task, SandboxPolicy } from './types.js';
 import { createTaskId, DEFAULT_POLICY } from './types.js';
 
+export const HARD_TERMINAL_TASK_STATUSES = [
+  'completed',
+  'failed',
+  'cancelled',
+  'blocked_by_policy',
+] as const;
+
+export const HEURISTIC_TERMINAL_TASK_STATUSES = [
+  'suspected_stall',
+  'no_progress',
+] as const;
+
+export const NON_TERMINAL_MANAGER_ACTION_TASK_STATUSES = [
+  'permission_request',
+  'advisory_needed',
+] as const;
+
 export interface TaskSpecInput {
   owner_session_id: string;
   title: string;
@@ -81,5 +98,17 @@ export function validateTask(task: Task): Task {
  * Check whether a Task status represents a terminal state.
  */
 export function isTerminal(status: string): boolean {
-  return ['completed', 'failed', 'cancelled', 'blocked_by_policy', 'suspected_stall', 'no_progress'].includes(status);
+  return isHardTerminal(status) || isHeuristicTerminal(status);
+}
+
+export function isHardTerminal(status: string): boolean {
+  return (HARD_TERMINAL_TASK_STATUSES as readonly string[]).includes(status);
+}
+
+export function isHeuristicTerminal(status: string): boolean {
+  return (HEURISTIC_TERMINAL_TASK_STATUSES as readonly string[]).includes(status);
+}
+
+export function isNonTerminalManagerAction(status: string): boolean {
+  return (NON_TERMINAL_MANAGER_ACTION_TASK_STATUSES as readonly string[]).includes(status);
 }

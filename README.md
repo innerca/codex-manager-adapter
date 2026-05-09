@@ -39,6 +39,8 @@ This feed is intentionally low-noise. It records only major lifecycle milestones
 - `suspected_stall`, `no_progress`, `advisory_needed`
 - archive and notification acknowledgement
 
+The session feed is also queryable through the `inspect_manager_feed` MCP tool, which returns parsed entries newest first with optional filters (`limit`, `task_id`, `kind`, `requires_manager_action`).
+
 Use this feed first when deciding whether to manually intervene. For full evidence, fall through to the existing detailed records:
 
 - task event trail: `tasks/<task_id>/events.jsonl`
@@ -73,6 +75,7 @@ The current MVP checkpoint supports this end-to-end flow:
    - `get_task_result`
    - `inspect_task_logs`
    - `get_task_events`
+   - `inspect_manager_feed`
    - `list_notifications`
 5. Codex can converge common cases through:
    - `terminate_worker`
@@ -100,9 +103,34 @@ Implemented and accepted today:
 Core tools currently exposed by the server:
 
 - worker lifecycle: `spawn_worker`, `delegate_task`, `terminate_worker`
-- task visibility: `list_my_tasks`, `get_task_result`, `inspect_task_logs`, `get_task_events`
+- task visibility: `list_my_tasks`, `get_task_result`, `inspect_task_logs`, `get_task_events`, `inspect_manager_feed`
 - recovery and review: `attach_task`, `apply_task_patch`, `reject_task`, `archive_task`
 - notifications and control-plane: `list_notifications`, `acknowledge_notification`, `reconcile_tasks`
+
+## Failure Contract
+
+The MCP server is a tool control plane, not a service orchestrator. Failure handling follows four rules:
+
+- rules stay simple and deterministic
+- execution truth must be evidence-backed
+- failures may leave durable remains, but should not fabricate success or fake recovery
+- automatic recovery is out of scope
+
+Status intent:
+
+- execution-truth states: `completed`, `failed`, `cancelled`, `blocked_by_policy`
+- worker-returned manager-action state: `permission_request`
+- diagnostic states, not execution truth: `suspected_stall`, `no_progress`, `advisory_needed`
+
+When a failure or diagnostic state is written, the preferred outcome is not “self-heal in the background”. The preferred outcome is a clean, inspectable remains set:
+
+- task status
+- structured result
+- event trail
+- control-plane feed entry
+- notification when manager action is justified
+
+If the adapter cannot safely converge a state without guessing, it should fail conservatively and leave inspectable remains rather than rewrite history.
 
 ## Boundaries
 
@@ -118,6 +146,22 @@ This repository does not currently try to be any of the following:
 The server remains deterministic and local. Codex decides; workers execute.
 
 The server is not the primary supervision loop. Preferred supervision lives in the Codex workflow itself, optionally through one supervisor subagent. Server-side reconcile remains a safety net.
+
+## Tradeoffs
+
+- local-first state and recovery, not service-grade continuous supervision
+- session-owned visibility by default, not global shared visibility
+- bounded wake budgets, not infinite polling
+- simple deterministic rules, not broad self-healing
+- durable remains over hidden cleanup
+- manager authority over worker autonomy
+
+Failure-handling tradeoff:
+
+- simpler rules reduce surprise and false recovery
+- durable remains are preferred over hidden cleanup
+- some historical records may need explicit human handling later
+- the adapter intentionally does not chase service-style self-healing for long-tail cases
 
 ## Current Status
 
@@ -140,10 +184,20 @@ So the current workflow must treat automatic manager wake-up as unproven.
 
 Current wake strategy:
 
-- short waits (same-turn answer expected): use explicit `wait_agent`
-- medium/long tasks: default to supervisor-first + heartbeat — the supervisor polls MCP state and collects evidence; the main thread wakes on a heartbeat timer to decide whether to continue or act
+- short waits (same-turn answer expected): use explicit `wait_agent`, a short `sleep`, or one in-turn supervisor
+- non-short tasks: default to supervisor-first + heartbeat with a bounded wake budget at `T+5`, `T+15`, `T+30`, `T+45`, and `T+90`
+- at each wake, check only for new evidence such as unread notifications, terminal results, or explicit manager-action states
+- if the task is only `running`, do not infer failure; schedule the next wake and keep the human out of the loop
+- if the task is still `running` at `T+90`, stop automatic continuation and leave the durable state/inbox for later manual handling
 - manual user wake-up is a fallback reserved for manager-action states when no verified delivery bridge exists (`permission_request`, `blocked_by_policy`, `suspected_stall`, `no_progress`, `advisory_needed`, final patch ready)
 - do not involve the human just because background work exists
+
+Wake-strategy tradeoff:
+
+- short tasks get faster feedback by staying in-turn
+- non-short tasks get a bounded wake budget instead of open-ended polling
+- tasks that outlive the wake budget fall back to durable state and later manual handling
+- this avoids unbounded context burn, but accepts that very long tasks are not automatically supervised forever
 
 Post-restart verification confirmed that the clean control-plane feed now records major milestones such as `task_created`, `worker_started`, `task_completed`, `task_blocked`, `task_archived`, and `notification_acknowledged`.
 

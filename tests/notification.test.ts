@@ -85,6 +85,18 @@ describe('notification generation', () => {
     expect(result!.notification.summary).toContain('cancelled');
   });
 
+  it('blocked task produces a task_blocked notification', async () => {
+    const sessionId = randomUUID();
+    const task = makeTask(sessionId, { status: 'blocked_by_policy' });
+    await saveTask(task);
+
+    const result = await ensureNotificationForTask(task.task_id, 'task_blocked');
+    expect(result).not.toBeNull();
+    expect(result!.created).toBe(true);
+    expect(result!.notification.kind).toBe('task_blocked');
+    expect(result!.notification.summary).toContain('blocked');
+  });
+
   it('permission_requested task produces a permission_requested notification', async () => {
     const sessionId = randomUUID();
     const task = makeTask(sessionId, { status: 'permission_request' });

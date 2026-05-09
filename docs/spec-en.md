@@ -97,6 +97,15 @@ They return evidence such as:
 
 Codex remains the reviewer of record.
 
+## Tradeoffs
+
+- local-first control and recovery, not service-grade continuity
+- session-owned visibility by default, not ambient global sharing
+- bounded wake budgets, not continuous supervision
+- deterministic rules, not broad self-healing behavior
+- durable remains over hidden cleanup
+- explicit manager authority over worker autonomy
+
 ## Current Tool Surface
 
 Current MCP tools:
@@ -108,6 +117,7 @@ Current MCP tools:
 - `get_task_result`
 - `inspect_task_logs`
 - `get_task_events`
+- `inspect_manager_feed`
 - `attach_task`
 - `terminate_worker`
 - `apply_task_patch`
@@ -140,6 +150,35 @@ It should stay low-noise and decision-oriented across historical sessions. Detai
 
 Default visibility is session-owned. Cross-session access must be explicit.
 
+### Failure contract
+
+The adapter is a tool, not a service. So failure handling is intentionally conservative.
+
+Rules:
+
+- keep state transitions direct and inspectable
+- do not replace missing evidence with guessed success
+- do not treat heuristic diagnosis as execution truth
+- do not add background self-healing behavior that mutates history
+
+Status classification:
+
+- execution-truth states: `completed`, `failed`, `cancelled`, `blocked_by_policy`
+- worker-returned manager-action state: `permission_request`
+- diagnostic states only: `suspected_stall`, `no_progress`, `advisory_needed`
+
+Diagnostic states exist to tell the manager “look here”, not to claim the worker definitely failed. If later concrete evidence arrives, concrete evidence wins.
+
+Failure remains contract:
+
+- a meaningful failure path should leave a task status
+- it should leave a structured result when possible
+- it should append an event
+- it should append a control-plane feed record
+- it should notify the manager only when action is justified
+
+If the adapter cannot safely reconcile without guessing, it should stop at durable remains and let the manager or operator decide.
+
 ## Sandbox Rule
 
 Workers execute under declared sandbox policy.
@@ -164,6 +203,12 @@ The next engineering target is not broader automation. It is tighter control sem
 - keep manager-facing signals visible without turning healthy tasks into noise
 - keep researching whether live-thread wake-up is possible without expensive polling
 
+Tradeoff:
+
+- this design prefers truthfulness over seamlessness
+- some failed or ambiguous tasks will remain as inspectable remains instead of being auto-repaired
+- this increases manual cleanup in edge cases, but avoids service-like hidden behavior and fake certainty
+
 ## Delivery Reality
 
 Current local experiments establish these facts:
@@ -177,10 +222,20 @@ So workflow must not assume automatic manager wake-up today.
 
 Operational wake policy:
 
-- if the manager needs a result in the same turn and the latency is expected to be short, use an explicit waiting path such as `wait_agent`
-- otherwise prefer `supervisor-first + heartbeat`, where the supervisor keeps polling MCP state and collecting evidence while the main thread wakes on a timer for the next decision point
+- if the manager needs a result in the same turn and the latency is expected to be short, use an explicit waiting path such as `wait_agent`, a short `sleep`, or one in-turn supervisor
+- otherwise prefer `supervisor-first + heartbeat` with a bounded wake budget at `T+5`, `T+15`, `T+30`, `T+45`, and `T+90`
+- at each wake, inspect only new evidence: unread notifications, terminal results, or explicit manager-action states
+- if the task is only `running`, do not infer failure; schedule the next wake and continue
+- if the task is still `running` at `T+90`, stop automatic continuation and leave durable state/inbox evidence for later manual handling
 - manual user wake-up is a fallback for action-required states when no verified delivery bridge exists
 - do not wake the human merely because a background task is still running
+
+Wake-policy tradeoff:
+
+- bounded wake budgets protect the main Codex thread from infinite supervision cost
+- short tasks stay responsive because they can still be handled in-turn
+- long-running tasks may finish after the last wake and wait in durable state until a later human check
+- this is an intentional tradeoff in favor of context cost control over service-style continuous supervision
 
 Post-restart verification confirmed that the clean feed records major control-plane milestones including `task_created`, `worker_started`, `task_completed`, `task_blocked`, `task_archived`, and `notification_acknowledged`.
 
