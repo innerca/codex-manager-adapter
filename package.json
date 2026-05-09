@@ -1,0 +1,21 @@
+{
+  "name": "codex-manager-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Session-owned manager layer for Codex on top of reusable agent harnesses",
+  "scripts": {
+    "build": "tsc",
+    "start": "node --experimental-specifier-resolution=node dist/index.js",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

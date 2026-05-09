@@ -1,0 +1,91 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://codex-manager-adapter/schemas/result.schema.json",
+  "title": "TaskResult",
+  "description": "Normalized result from a worker execution",
+  "type": "object",
+  "required": ["task_id", "status", "summary", "artifacts", "metadata"],
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Task this result belongs to"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["completed", "failed", "cancelled", "blocked_by_policy"],
+      "description": "Final execution status"
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise worker-written summary of what was done"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Artifact"
+      },
+      "description": "Evidence bundle: diffs, logs, changed files"
+    },
+    "metadata": {
+      "$ref": "#/definitions/RunMetadata"
+    },
+    "error": {
+      "type": "string",
+      "description": "Error message if status is failed"
+    },
+    "blocked_reason": {
+      "type": "string",
+      "description": "Policy violation detail if blocked_by_policy"
+    }
+  },
+  "definitions": {
+    "Artifact": {
+      "type": "object",
+      "required": ["path", "type", "content"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Artifact file path or logical name"
+        },
+        "content": {
+          "type": "string",
+          "description": "Text content of the artifact"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["diff", "log", "file", "summary"],
+          "description": "Artifact category"
+        }
+      }
+    },
+    "RunMetadata": {
+      "type": "object",
+      "required": ["runner_id", "model", "started_at", "completed_at"],
+      "properties": {
+        "runner_id": {
+          "type": "string",
+          "description": "Runner implementation identifier"
+        },
+        "model": {
+          "type": "string",
+          "description": "Worker model identifier"
+        },
+        "estimated_cost": {
+          "type": "number",
+          "description": "Estimated execution cost, if available"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO 8601 execution start"
+        },
+        "completed_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO 8601 execution end"
+        }
+      }
+    }
+  }
+}

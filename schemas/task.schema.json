@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://codex-manager-adapter/schemas/task.schema.json",
+  "title": "Task",
+  "description": "A bounded execution task delegated to a worker",
+  "type": "object",
+  "required": [
+    "task_id", "owner_session_id", "status", "title",
+    "instructions", "sandbox", "created_at", "updated_at"
+  ],
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique task identifier"
+    },
+    "owner_session_id": {
+      "type": "string",
+      "description": "Session that created this task"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "running", "completed", "failed", "cancelled", "blocked_by_policy"],
+      "description": "Current task lifecycle state"
+    },
+    "title": {
+      "type": "string",
+      "description": "Short human-readable title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional longer description"
+    },
+    "instructions": {
+      "type": "string",
+      "description": "Detailed execution instructions for the worker"
+    },
+    "sandbox": {
+      "$ref": "policy.schema.json",
+      "description": "Sandbox policy constraining the worker"
+    },
+    "worker_id": {
+      "type": "string",
+      "description": "Assigned worker, if spawned"
+    },
+    "repo_path": {
+      "type": "string",
+      "description": "Absolute path to the target repository"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 creation timestamp"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 last-update timestamp"
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://codex-manager-adapter/schemas/policy.schema.json",
+  "title": "SandboxPolicy",
+  "description": "Sandbox policy for a delegated task",
+  "type": "object",
+  "required": ["cwd", "allowed_paths", "forbidden_paths", "allowed_tools", "test_commands", "sandbox_profile"],
+  "properties": {
+    "cwd": {
+      "type": "string",
+      "description": "Working directory for the worker"
+    },
+    "allowed_paths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Paths the worker is allowed to read/write"
+    },
+    "forbidden_paths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Paths the worker must never access"
+    },
+    "allowed_tools": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Tools the worker may use (e.g. Read, Write, Bash, Edit)"
+    },
+    "test_commands": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Commands to run for verification"
+    },
+    "sandbox_profile": {
+      "type": "string",
+      "enum": ["read_only", "bounded_write", "elevated_local"],
+      "description": "Sandbox restriction level"
+    }
+  }
+}
