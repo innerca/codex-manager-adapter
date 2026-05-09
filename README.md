@@ -167,9 +167,10 @@ The server feed is authoritative for adapter-side and `Claude CLI/Desktop` worke
 
 ## Documents
 
-- human design notes: `docs/solution-cn.md`
+Public repository docs:
+
+- user manual: `docs/user-manual.md`
 - AI execution spec: `docs/spec-en.md`
-- technical direction: `docs/technical-plan.md`
-- current delivery focus: `docs/execution-plan.md`
-- delivery / wake-up research: `docs/delivery-research.md`
 - manager skill source: `skills/codex-manager/SKILL.md`
+
+Local working notes should live under `docs/work/`, which is ignored by git.

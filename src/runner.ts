@@ -29,12 +29,18 @@ export interface ClaudeRunnerConfig {
   model?: string;
   /** Optional watchdog instance — if set, refresh() is called on real output. */
   watchdog?: Watchdog;
+  /** How long to wait after SIGTERM before escalating to SIGKILL. */
+  cancelGraceMs?: number;
+  /** How long to wait after SIGKILL before treating cancellation as unconfirmed. */
+  cancelKillWaitMs?: number;
 }
 
 const DEFAULT_CONFIG: Required<ClaudeRunnerConfig> = {
   command: 'claude',
   model: 'deepseek-v4-flash-231b',
   watchdog: undefined as unknown as Watchdog,
+  cancelGraceMs: 2_000,
+  cancelKillWaitMs: 2_000,
 };
 
 function resolveConfig(partial?: ClaudeRunnerConfig): Required<ClaudeRunnerConfig> {
@@ -42,6 +48,8 @@ function resolveConfig(partial?: ClaudeRunnerConfig): Required<ClaudeRunnerConfi
     command: process.env.CODEX_WORKER_COMMAND || partial?.command || DEFAULT_CONFIG.command,
     model: process.env.CODEX_WORKER_MODEL || partial?.model || DEFAULT_CONFIG.model,
     watchdog: partial?.watchdog ?? DEFAULT_CONFIG.watchdog,
+    cancelGraceMs: partial?.cancelGraceMs ?? DEFAULT_CONFIG.cancelGraceMs,
+    cancelKillWaitMs: partial?.cancelKillWaitMs ?? DEFAULT_CONFIG.cancelKillWaitMs,
   };
 }
 
@@ -122,6 +130,9 @@ export class ClaudeRunner implements Runner {
 
   private config: Required<ClaudeRunnerConfig>;
   private active: Map<string, ChildProcess> = new Map();
+  private cancelRequested: Set<string> = new Set();
+  private cancelWaiters: Map<string, { promise: Promise<void>; resolve: () => void; reject: (err: Error) => void }> = new Map();
+  private pendingOutputWrites: Map<string, Promise<void>> = new Map();
 
   constructor(config?: ClaudeRunnerConfig) {
     this.config = resolveConfig(config);
@@ -164,7 +175,11 @@ export class ClaudeRunner implements Runner {
 
     // Register stream handlers BEFORE any async awaits so we don't miss early output
     const onChunk = (chunk: Buffer) => {
-      appendFile(outputPath, chunk).catch(() => {});
+      const pending = this.pendingOutputWrites.get(workerId) || Promise.resolve();
+      const next = pending
+        .then(() => appendFile(outputPath, chunk))
+        .catch(() => {});
+      this.pendingOutputWrites.set(workerId, next);
     };
     proc.stdout.on('data', onChunk);
     proc.stderr.on('data', onChunk);
@@ -227,6 +242,25 @@ export class ClaudeRunner implements Runner {
     proc.on('exit', async (code) => {
       this.active.delete(workerId);
 
+      if (this.cancelRequested.has(workerId)) {
+        try {
+          if (worker.task_id) {
+            await this.finalizeCancellation(workerId, worker.task_id, code);
+          } else {
+            await updateWorker(workerId, { status: 'cancelled' });
+          }
+          this.resolveCancelWaiter(workerId);
+        } catch (err) {
+          this.rejectCancelWaiter(
+            workerId,
+            err instanceof Error ? err : new Error(String(err)),
+          );
+        } finally {
+          this.cancelRequested.delete(workerId);
+        }
+        return;
+      }
+
       // Terminal authority guard: if the manager (via cancel, reconcile, or other
       // convergence path) has already placed this task into a terminal or
       // decision-required state, the runner must not overwrite it.
@@ -245,11 +279,13 @@ export class ClaudeRunner implements Runner {
             appendEvent(worker.task_id, 'worker_exited', { worker_id: workerId, exit_code: code }),
           ]);
         }
+        this.pendingOutputWrites.delete(workerId);
         return;
       }
 
       if (worker.task_id) {
         try {
+          await this.flushWorkerOutput(workerId);
           const rawOutput = await readFile(outputPath, 'utf-8');
           const result = normalizeWorkerOutput(worker.task_id, rawOutput, {
             runner_id: 'claude-runner',
@@ -285,9 +321,11 @@ export class ClaudeRunner implements Runner {
           await updateTaskRuntime(worker.task_id, { phase: 'done', finished_at: new Date().toISOString() });
           await appendEvent(worker.task_id, 'worker_exited', { worker_id: workerId, exit_code: code });
         }
+        this.pendingOutputWrites.delete(workerId);
       } else {
         const finalStatus: WorkerStatus = code === 0 ? 'completed' : 'failed';
         await updateWorker(workerId, { status: finalStatus });
+        this.pendingOutputWrites.delete(workerId);
       }
     });
 
@@ -338,6 +376,7 @@ export class ClaudeRunner implements Runner {
         });
         ensureNotificationForTask(worker.task_id, 'task_failed').catch(() => {});
       }
+      this.pendingOutputWrites.delete(workerId);
     });
   }
 
@@ -347,6 +386,7 @@ export class ClaudeRunner implements Runner {
   }
 
   async fetchArtifacts(workerId: string): Promise<string[]> {
+    await this.flushWorkerOutput(workerId);
     const outputPath = getWorkerOutputPath(workerId);
     try {
       const content = await readFile(outputPath, 'utf-8');
@@ -357,36 +397,143 @@ export class ClaudeRunner implements Runner {
   }
 
   async cancel(workerId: string): Promise<void> {
-    const proc = this.active.get(workerId);
-
-    // 1. Set worker cancelled FIRST — the on('exit') / on('error') guards
-    //    check this and will early-return instead of overwriting.
-    await updateWorker(workerId, { status: 'cancelled' });
-
     const worker = await getWorker(workerId);
-    if (!worker?.task_id) {
-      if (proc) { proc.kill('SIGTERM'); this.active.delete(workerId); }
+    if (!worker) throw new Error(`Worker ${workerId} not found`);
+
+    if (this.cancelRequested.has(workerId)) {
+      await this.getOrCreateCancelWaiter(workerId).promise;
       return;
     }
 
-    // 2. Authoritative task + runtime state
+    const proc = this.active.get(workerId);
+    const waiter = this.getOrCreateCancelWaiter(workerId);
+    this.cancelRequested.add(workerId);
+
+    if (!worker?.task_id) {
+      if (!proc) {
+        await updateWorker(workerId, { status: 'cancelled' });
+        this.cancelRequested.delete(workerId);
+        this.resolveCancelWaiter(workerId);
+        return;
+      }
+      proc.kill('SIGTERM');
+      const exited = await this.waitForProcessExit(proc, this.config.cancelGraceMs);
+      if (!exited) {
+        proc.kill('SIGKILL');
+        const killed = await this.waitForProcessExit(proc, this.config.cancelKillWaitMs);
+        if (!killed) {
+          const err = new Error(`Worker ${workerId} did not exit after SIGTERM/SIGKILL; cancellation not confirmed.`);
+          this.rejectCancelWaiter(workerId, err);
+          throw err;
+        }
+      }
+      await waiter.promise;
+      return;
+    }
+
+    // Record cancellation request first, but do not claim terminal cancellation
+    // until the subprocess exit is actually observed.
     await Promise.all([
-      updateTask(worker.task_id, { status: 'cancelled' }),
-      updateTaskRuntime(worker.task_id, { phase: 'shutting_down', finished_at: new Date().toISOString() }),
+      updateTaskRuntime(worker.task_id, { phase: 'shutting_down' }),
       appendEvent(worker.task_id, 'worker_cancel_requested', { worker_id: workerId }),
     ]);
 
-    // 3. Persist cancelled result with whatever partial output exists.
-    //    Build a clean result directly — do not pass through normalizeWorkerOutput
-    //    since partial/harness output should not change the result status.
+    // No live subprocess to kill; converge cancellation immediately.
+    if (!proc) {
+      await this.finalizeCancellation(workerId, worker.task_id, null);
+      this.cancelRequested.delete(workerId);
+      this.resolveCancelWaiter(workerId);
+      return;
+    }
+
+    proc.kill('SIGTERM');
+    let exited = await this.waitForProcessExit(proc, this.config.cancelGraceMs);
+
+    if (!exited) {
+      await appendEvent(worker.task_id, 'worker_cancel_requested', {
+        worker_id: workerId,
+        signal: 'SIGKILL',
+        escalation: true,
+      });
+      proc.kill('SIGKILL');
+      exited = await this.waitForProcessExit(proc, this.config.cancelKillWaitMs);
+    }
+
+    if (!exited) {
+      const message = `Worker ${workerId} did not exit after SIGTERM/SIGKILL; cancellation not confirmed.`;
+      await this.raiseCancellationAdvisory(worker.task_id, workerId, message);
+      const err = new Error(message);
+      this.rejectCancelWaiter(workerId, err);
+      throw err;
+    }
+
+    await waiter.promise;
+  }
+
+  private getOrCreateCancelWaiter(workerId: string): { promise: Promise<void>; resolve: () => void; reject: (err: Error) => void } {
+    const existing = this.cancelWaiters.get(workerId);
+    if (existing) return existing;
+
+    let resolve!: () => void;
+    let reject!: (err: Error) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    const waiter = { promise, resolve, reject };
+    this.cancelWaiters.set(workerId, waiter);
+    return waiter;
+  }
+
+  private resolveCancelWaiter(workerId: string): void {
+    const waiter = this.cancelWaiters.get(workerId);
+    if (!waiter) return;
+    this.cancelWaiters.delete(workerId);
+    waiter.resolve();
+  }
+
+  private rejectCancelWaiter(workerId: string, err: Error): void {
+    const waiter = this.cancelWaiters.get(workerId);
+    if (!waiter) return;
+    this.cancelWaiters.delete(workerId);
+    waiter.reject(err);
+  }
+
+  private async waitForProcessExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
+    if (proc.exitCode !== null || proc.signalCode !== null) return true;
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.off('exit', onExit);
+        proc.off('close', onExit);
+        resolve(proc.exitCode !== null || proc.signalCode !== null);
+      };
+      const onExit = () => finish();
+      const timer = setTimeout(() => finish(), timeoutMs);
+      proc.once('exit', onExit);
+      proc.once('close', onExit);
+    });
+  }
+
+  private async finalizeCancellation(workerId: string, taskId: string, code: number | null): Promise<void> {
+    const currentTask = await getTask(taskId);
+    if (!currentTask) return;
+
     const partialOutput = await this.fetchArtifacts(workerId);
     const now = new Date().toISOString();
     const artifacts = partialOutput.length > 0
       ? [{ path: 'worker-output.txt' as const, content: partialOutput[0], type: 'log' as const }]
       : [];
 
-    await saveResult(worker.task_id, {
-      task_id: worker.task_id,
+    await updateWorker(workerId, { status: 'cancelled' });
+    await updateTask(taskId, { status: 'cancelled' });
+    await updateTaskRuntime(taskId, { phase: 'done', finished_at: now });
+    await saveResult(taskId, {
+      task_id: taskId,
       status: 'cancelled',
       summary: partialOutput.length > 0
         ? 'Worker was cancelled by manager. Partial output preserved.'
@@ -395,12 +542,16 @@ export class ClaudeRunner implements Runner {
       metadata: {
         runner_id: 'claude-runner',
         model: this.config.model,
-        started_at: now,
+        started_at: currentTask.runtime?.started_at || currentTask.created_at,
         completed_at: now,
       },
     });
-    await appendEvent(worker.task_id, 'task_cancelled', { worker_id: workerId });
-    await appendControlPlaneLogForTask(worker.task_id, {
+    await appendEvent(taskId, 'task_cancelled', {
+      worker_id: workerId,
+      exit_code: code,
+    });
+    await appendEvent(taskId, 'worker_exited', { worker_id: workerId, exit_code: code });
+    await appendControlPlaneLogForTask(taskId, {
       source: 'claude_runner',
       kind: 'task_cancelled',
       status: 'cancelled',
@@ -411,16 +562,55 @@ export class ClaudeRunner implements Runner {
       worker_id: workerId,
       details: {
         partial_output_preserved: partialOutput.length > 0,
+        exit_code: code,
       },
     });
-    ensureNotificationForTask(worker.task_id, 'task_cancelled').catch(() => {});
+    ensureNotificationForTask(taskId, 'task_cancelled').catch(() => {});
+    this.pendingOutputWrites.delete(workerId);
+  }
 
-    // 4. Kill the subprocess. The on('exit') guard will see worker→cancelled,
-    //    update the runtime to done, and return without overwriting state.
-    if (proc) {
-      proc.kill('SIGTERM');
-      this.active.delete(workerId);
-    }
+  private async raiseCancellationAdvisory(taskId: string, workerId: string, summary: string): Promise<void> {
+    const task = await getTask(taskId);
+    if (!task) return;
+    const now = new Date().toISOString();
+
+    await updateTask(taskId, { status: 'advisory_needed' });
+    await updateTaskRuntime(taskId, { phase: 'shutting_down' });
+    await saveResult(taskId, {
+      task_id: taskId,
+      status: 'advisory_needed',
+      summary,
+      artifacts: [],
+      metadata: {
+        runner_id: 'claude-runner',
+        model: this.config.model,
+        started_at: task.runtime?.started_at || task.created_at,
+        completed_at: now,
+      },
+    });
+    await appendEvent(taskId, 'advisory_raised', {
+      worker_id: workerId,
+      reason: summary,
+      reason_code: 'cancellation_unconfirmed',
+    });
+    await appendControlPlaneLogForTask(taskId, {
+      source: 'claude_runner',
+      kind: 'task_advisory',
+      status: 'advisory_needed',
+      summary,
+      requires_manager_action: true,
+      worker_id: workerId,
+      details: {
+        cancel_signal_sequence: ['SIGTERM', 'SIGKILL'],
+      },
+    });
+    ensureNotificationForTask(taskId, 'task_advisory').catch(() => {});
+  }
+
+  private async flushWorkerOutput(workerId: string): Promise<void> {
+    const pending = this.pendingOutputWrites.get(workerId);
+    if (!pending) return;
+    await pending.catch(() => {});
   }
 }
 

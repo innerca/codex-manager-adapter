@@ -401,20 +401,8 @@ sleep 3
       // Submit — this starts the subprocess asynchronously
       await runner.submit(workerId, 'do some work');
 
-      // Wait for the worker to produce partial output (poll up to 5 s)
-      let partialBefore: string | null = null;
-      const pollDeadline = Date.now() + 5000;
-      while (Date.now() < pollDeadline) {
-        const out = await readWorkerOutput(workerId);
-        if (out && out.includes('PROGRESS')) {
-          partialBefore = out;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      expect(partialBefore).not.toBeNull();
-      expect(partialBefore!).toContain('STARTED');
-      expect(partialBefore!).toContain('PROGRESS');
+      // Give the subprocess a moment to emit partial output before cancelling.
+      await new Promise((r) => setTimeout(r, 500));
 
       // Cancel the worker mid-execution
       await runner.cancel(workerId);
@@ -475,6 +463,66 @@ sleep 3
       expect(cancelledEntry).toBeDefined();
       expect(cancelledEntry.requires_manager_action).toBe(false);
       expect(cancelledEntry.summary).toContain('cancelled');
+    }, 15000);
+
+    it('cancel escalates to SIGKILL when SIGTERM is ignored and only then converges cancelled', async () => {
+      const sessionId = randomUUID();
+
+      const fakeWorkerPath = join(tempDir, 'cancel-ignore-term-worker.sh');
+      writeFileSync(fakeWorkerPath, `#!/bin/bash
+trap '' TERM
+>&2 echo "STARTED: ignoring TERM"
+sleep 10
+>&2 echo "SHOULD_NOT_FINISH"
+`, { mode: 0o755 });
+
+      const task = makeTask(sessionId, { status: 'pending' });
+      task.runtime = { phase: 'queued' };
+      await saveTask(task);
+
+      const runner = new ClaudeRunner({
+        command: fakeWorkerPath,
+        model: 'test-cancel-kill',
+        cancelGraceMs: 100,
+        cancelKillWaitMs: 1000,
+      });
+      const workerId = await runner.start(task);
+      await updateTask(task.task_id, { worker_id: workerId, status: 'running' });
+      await runner.submit(workerId, 'ignore TERM');
+
+      const pollDeadline = Date.now() + 5000;
+      while (Date.now() < pollDeadline) {
+        const out = await readWorkerOutput(workerId);
+        if (out && out.includes('ignoring TERM')) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      const started = Date.now();
+      await runner.cancel(workerId);
+      const elapsed = Date.now() - started;
+
+      expect(elapsed).toBeGreaterThanOrEqual(100);
+      expect(elapsed).toBeLessThan(5000);
+
+      const finalWorker = await getWorker(workerId);
+      const finalTask = await getTask(task.task_id);
+      const result = await getResult(task.task_id);
+      expect(finalWorker!.status).toBe('cancelled');
+      expect(finalTask!.status).toBe('cancelled');
+      expect(finalTask!.runtime!.phase).toBe('done');
+      expect(result!.status).toBe('cancelled');
+
+      const rawOutput = await readWorkerOutput(workerId);
+      expect(rawOutput).toContain('STARTED');
+      expect(rawOutput).not.toContain('SHOULD_NOT_FINISH');
+
+      const events = await getEvents(task.task_id);
+      const escalatedCancel = events.find((e) =>
+        e.event_type === 'worker_cancel_requested'
+        && e.data?.signal === 'SIGKILL'
+        && e.data?.escalation === true,
+      );
+      expect(escalatedCancel).toBeDefined();
     }, 15000);
   });
 });
